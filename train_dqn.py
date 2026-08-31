@@ -14,23 +14,42 @@ from logger import log_game
 
 WEIGHTS_PATH = "dqn_weights.npz"
 OUTPUT_PATH = "outputs/dqn_games.csv"
+NUM_CHANNELS = 18
 
 
 class QNet(nn.Module):
     def __init__(self):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(16, 128), nn.ReLU(),
-            nn.Linear(128, 128), nn.ReLU(),
-            nn.Linear(128, 4),
-        )
+        self.conv_local = nn.Conv2d(NUM_CHANNELS, 128, kernel_size=2)
+        self.conv_row = nn.Conv2d(NUM_CHANNELS, 128, kernel_size=(1, 4))
+        self.conv_col = nn.Conv2d(NUM_CHANNELS, 128, kernel_size=(4, 1))
+        self.fc1 = nn.Linear(128 * 3 * 3 + 128 * 4 + 128 * 4, 128)
+        self.fc2 = nn.Linear(128, 128)
+        self.fc3 = nn.Linear(128, 4)
 
     def forward(self, x):
-        return self.net(x)
+        local = torch.relu(self.conv_local(x)).flatten(1)
+        row = torch.relu(self.conv_row(x)).flatten(1)
+        col = torch.relu(self.conv_col(x)).flatten(1)
+        x = torch.cat([local, row, col], dim=1)
+        x = torch.relu(self.fc1(x))
+        x = torch.relu(self.fc2(x))
+        return self.fc3(x)
 
 
 def encode(board):
-    return board.flatten().astype(np.float32) / 15.0
+    x = np.zeros((NUM_CHANNELS, 4, 4), dtype=np.float32)
+    for r in range(4):
+        for c in range(4):
+            x[board[r, c], r, c] = 1.0
+    return x
+
+
+def valid_mask(env):
+    mask = np.zeros(4, dtype=bool)
+    for a in env.get_valid_actions():
+        mask[a] = True
+    return mask
 
 
 def select_action(qnet, env, epsilon):
@@ -54,18 +73,24 @@ def save_weights(qnet):
     state_dict = qnet.state_dict()
     np.savez(
         WEIGHTS_PATH,
-        w1=state_dict["net.0.weight"].numpy(), b1=state_dict["net.0.bias"].numpy(),
-        w2=state_dict["net.2.weight"].numpy(), b2=state_dict["net.2.bias"].numpy(),
-        w3=state_dict["net.4.weight"].numpy(), b3=state_dict["net.4.bias"].numpy(),
+        w_conv_local=state_dict["conv_local.weight"].numpy(), b_conv_local=state_dict["conv_local.bias"].numpy(),
+        w_conv_row=state_dict["conv_row.weight"].numpy(), b_conv_row=state_dict["conv_row.bias"].numpy(),
+        w_conv_col=state_dict["conv_col.weight"].numpy(), b_conv_col=state_dict["conv_col.bias"].numpy(),
+        w_fc1=state_dict["fc1.weight"].numpy(), b_fc1=state_dict["fc1.bias"].numpy(),
+        w_fc2=state_dict["fc2.weight"].numpy(), b_fc2=state_dict["fc2.bias"].numpy(),
+        w_fc3=state_dict["fc3.weight"].numpy(), b_fc3=state_dict["fc3.bias"].numpy(),
     )
 
 
 def load_weights(qnet):
     d = np.load(WEIGHTS_PATH)
     state_dict = {
-        "net.0.weight": torch.tensor(d["w1"]), "net.0.bias": torch.tensor(d["b1"]),
-        "net.2.weight": torch.tensor(d["w2"]), "net.2.bias": torch.tensor(d["b2"]),
-        "net.4.weight": torch.tensor(d["w3"]), "net.4.bias": torch.tensor(d["b3"]),
+        "conv_local.weight": torch.tensor(d["w_conv_local"]), "conv_local.bias": torch.tensor(d["b_conv_local"]),
+        "conv_row.weight": torch.tensor(d["w_conv_row"]), "conv_row.bias": torch.tensor(d["b_conv_row"]),
+        "conv_col.weight": torch.tensor(d["w_conv_col"]), "conv_col.bias": torch.tensor(d["b_conv_col"]),
+        "fc1.weight": torch.tensor(d["w_fc1"]), "fc1.bias": torch.tensor(d["b_fc1"]),
+        "fc2.weight": torch.tensor(d["w_fc2"]), "fc2.bias": torch.tensor(d["b_fc2"]),
+        "fc3.weight": torch.tensor(d["w_fc3"]), "fc3.bias": torch.tensor(d["b_fc3"]),
     }
     qnet.load_state_dict(state_dict)
 
@@ -132,27 +157,30 @@ def train(episodes, time_budget_seconds, start_epsilon):
             prev_max = env.board.max()
             _, reward, done, _ = env.step(action)
             next_state = encode(env.board)
+            next_valid = valid_mask(env)
 
             merge_reward = reward / 4.0
             milestone_bonus = env.board.max() if env.board.max() > prev_max else 0.0
             shaped_reward = merge_reward + milestone_bonus
 
-            buffer.append((state, action, shaped_reward, next_state, float(done)))
+            buffer.append((state, action, shaped_reward, next_state, float(done), next_valid))
 
             if len(buffer) >= batch_size:
                 batch = random.sample(buffer, batch_size)
-                states, actions, rewards, next_states, dones = zip(*batch)
+                states, actions, rewards, next_states, dones, next_valids = zip(*batch)
 
                 states = torch.tensor(np.array(states))
                 actions = torch.tensor(actions).long()
                 rewards = torch.tensor(rewards, dtype=torch.float32)
                 next_states = torch.tensor(np.array(next_states))
                 dones = torch.tensor(dones, dtype=torch.float32)
+                next_valids = torch.tensor(np.array(next_valids))
 
                 q_values = qnet(states).gather(1, actions.unsqueeze(1)).squeeze(1)
 
                 with torch.no_grad():
-                    next_actions = qnet(next_states).argmax(1)
+                    next_q_online = qnet(next_states).masked_fill(~next_valids, -1e9)
+                    next_actions = next_q_online.argmax(1)
                     next_q = target(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
                     target_q = rewards + gamma * next_q * (1 - dones)
 
