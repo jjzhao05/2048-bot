@@ -1,8 +1,10 @@
+import os
 import pygame
 import sys
-    
-from game import Game2048Env
-from random_agent import choose_action
+
+from game import Game2048Env, to_value
+from heuristic_agent import choose_action
+from logger import log_game
 
 
 UP = 0
@@ -16,6 +18,7 @@ GRID_SIZE = 4
 TILE_SIZE = WINDOW_SIZE // GRID_SIZE
 FPS = 60
 BOT_MOVE_DELAY_MS = 150
+OUTPUT_DIR = "outputs"
 
 
 TILE_COLORS = {
@@ -50,7 +53,7 @@ def draw_board(screen, env, font, small_font, bot_mode):
 
     for r in range(GRID_SIZE):
         for c in range(GRID_SIZE):
-            value = int(board[r, c])
+            value = to_value(board[r, c])
             color = TILE_COLORS.get(value, (60, 58, 50))
 
             x = c * TILE_SIZE
@@ -102,6 +105,8 @@ def main():
 
     bot_mode = False
     last_bot_move_time = 0
+    game_logged = False
+    game_start_time = pygame.time.get_ticks()
 
     running = True
 
@@ -118,6 +123,8 @@ def main():
 
                 elif event.key == pygame.K_r:
                     env.reset()
+                    game_logged = False
+                    game_start_time = current_time
 
                 elif event.key == pygame.K_b:
                     bot_mode = not bot_mode
@@ -140,6 +147,13 @@ def main():
             game_over_text = font.render("GAME OVER", True, (255, 255, 255))
             rect = game_over_text.get_rect(center=(WINDOW_SIZE // 2, WINDOW_SIZE // 2))
             screen.blit(game_over_text, rect)
+
+            if not game_logged:
+                agent = "heuristic" if bot_mode else "human"
+                log_path = os.path.join(OUTPUT_DIR, f"{agent}_games.csv")
+                elapsed = (current_time - game_start_time) / 1000
+                log_game(log_path, agent, env.score, to_value(env.board.max()), env.steps, elapsed)
+                game_logged = True
 
         pygame.display.flip()
         clock.tick(FPS)

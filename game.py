@@ -2,14 +2,20 @@ import numpy as np
 
 from moves import move
 
+
+def to_value(exp):
+    return 2 ** int(exp) if exp > 0 else 0
+
 class Game2048Env:
     def __init__(self):
         self.board = np.zeros((4, 4), dtype=int)
         self.score = 0
+        self.steps = 0
 
     def reset(self):
         self.board = np.zeros((4, 4), dtype=int)
         self.score = 0
+        self.steps = 0
 
         self.spawn_tile()
         self.spawn_tile()
@@ -25,11 +31,12 @@ class Game2048Env:
         row, col = empty_cells[np.random.randint(len(empty_cells))]
 
         if np.random.random() < 0.9:
-            self.board[row, col] = 2
+            self.board[row, col] = 1
         else:
-            self.board[row, col] = 4
+            self.board[row, col] = 2
 
     def step(self, action):
+        self.steps += 1
         new_board, score_gained, changed = move(self.board, action)
 
         if not changed:
@@ -39,7 +46,7 @@ class Game2048Env:
             info = {
                 "score": self.score,
                 "valid": False,
-                "max_tile": int(self.board.max())
+                "max_tile": to_value(self.board.max())
             }
 
             return self.board.copy(), reward, done, info
@@ -55,7 +62,7 @@ class Game2048Env:
         info = {
             "score": self.score,
             "valid": True,
-            "max_tile": int(self.board.max())
+            "max_tile": to_value(self.board.max())
         }
 
         return self.board.copy(), reward, done, info

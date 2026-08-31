@@ -14,9 +14,9 @@ def merge_row_left(row):
 
     while i < len(nonzero):
         if i + 1 < len(nonzero) and nonzero[i] == nonzero[i + 1]:
-            merged_value = nonzero[i] * 2
+            merged_value = nonzero[i] + 1
             merged_row.append(merged_value)
-            score_gained += merged_value
+            score_gained += 2 ** merged_value
             i += 2
         else:
             merged_row.append(nonzero[i])
