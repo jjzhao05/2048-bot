@@ -1,6 +1,6 @@
 import os
 import random
-import sys
+import argparse
 import time
 from collections import deque
 
@@ -69,6 +69,60 @@ def select_action(qnet, env, epsilon):
     return max(q_valid, key=q_valid.get)
 
 
+def select_actions(qnet, envs, epsilon):
+    """Choose actions for several environments with one batched network call."""
+    actions = [None] * len(envs)
+    greedy_indices = []
+    greedy_valid_actions = []
+
+    for index, env in enumerate(envs):
+        valid = env.get_valid_actions()
+        if not valid:
+            continue
+        if random.random() < epsilon:
+            actions[index] = random.choice(valid)
+        else:
+            greedy_indices.append(index)
+            greedy_valid_actions.append(valid)
+
+    if greedy_indices:
+        states = torch.from_numpy(
+            np.stack([encode(envs[index].board) for index in greedy_indices])
+        )
+        with torch.inference_mode():
+            q_values = qnet(states).numpy()
+        for q, index, valid in zip(q_values, greedy_indices, greedy_valid_actions):
+            actions[index] = max(valid, key=lambda action: q[action])
+
+    return actions
+
+
+def optimize(qnet, target, buffer, optimizer, batch_size, gamma):
+    batch = random.sample(buffer, batch_size)
+    states, actions, rewards, next_states, dones, next_valids = zip(*batch)
+
+    states = torch.from_numpy(np.array(states))
+    actions = torch.tensor(actions).long()
+    rewards = torch.tensor(rewards, dtype=torch.float32)
+    next_states = torch.from_numpy(np.array(next_states))
+    dones = torch.tensor(dones, dtype=torch.float32)
+    next_valids = torch.from_numpy(np.array(next_valids))
+
+    q_values = qnet(states).gather(1, actions.unsqueeze(1)).squeeze(1)
+
+    with torch.no_grad():
+        next_q_online = qnet(next_states).masked_fill(~next_valids, -1e9)
+        next_actions = next_q_online.argmax(1)
+        next_q = target(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
+        target_q = rewards + gamma * next_q * (1 - dones)
+
+    loss = nn.functional.smooth_l1_loss(q_values, target_q)
+    optimizer.zero_grad()
+    loss.backward()
+    nn.utils.clip_grad_norm_(qnet.parameters(), max_norm=10.0)
+    optimizer.step()
+
+
 def save_weights(qnet):
     state_dict = qnet.state_dict()
     np.savez(
@@ -95,64 +149,79 @@ def load_weights(qnet):
     qnet.load_state_dict(state_dict)
 
 
-def evaluate(qnet, games=50):
+def evaluate(qnet, games=500, num_envs=4):
     scores = []
-
-    for _ in range(games):
-        env = Game2048Env()
+    envs = [Game2048Env() for _ in range(min(num_envs, games))]
+    starts = []
+    for env in envs:
         env.reset()
-        done = False
-        start = time.time()
+        starts.append(time.time())
+    while len(scores) < games:
+        actions = select_actions(qnet, envs, epsilon=0.0)
+        for index, (env, action) in enumerate(zip(envs, actions)):
+            done = action is None
+            if not done:
+                _, _, done, _ = env.step(action)
+            if not done:
+                continue
 
-        while not done:
-            action = select_action(qnet, env, epsilon=0.0)
-
-            if action is None:
+            elapsed = time.time() - starts[index]
+            scores.append(env.score)
+            log_game(OUTPUT_PATH, "dqn", env.score, to_value(env.board.max()), env.steps, elapsed)
+            if len(scores) == games:
                 break
-
-            _, _, done, _ = env.step(action)
-
-        elapsed = time.time() - start
-        scores.append(env.score)
-        log_game(OUTPUT_PATH, "dqn", env.score, to_value(env.board.max()), env.steps, elapsed)
+            env.reset()
+            starts[index] = time.time()
 
     return scores
 
 
-def train(episodes, time_budget_seconds, start_epsilon):
+def train(
+    episodes,
+    time_budget_seconds,
+    start_epsilon,
+    resume=False,
+    num_envs=4,
+    updates_per_rollout=1,
+    eval_every=2000,
+    eval_games=500,
+):
     qnet = QNet()
 
-    if os.path.exists(WEIGHTS_PATH):
+    if resume and os.path.exists(WEIGHTS_PATH):
         load_weights(qnet)
 
     target = QNet()
     target.load_state_dict(qnet.state_dict())
     optimizer = optim.Adam(qnet.parameters(), lr=1e-3)
 
-    buffer = deque(maxlen=20000)
+    buffer = deque(maxlen=100000)
     batch_size = 64
+    learning_starts = 2000
     gamma = 0.99
     epsilon = start_epsilon
     epsilon_min = 0.05
-    epsilon_decay = 0.99995
-    sync_every = 500
+    epsilon_decay = 0.99985
+    sync_every = 3000
     step_count = 0
 
     start = time.time()
     ep = 0
     scores = []
-    env = Game2048Env()
+    envs = [Game2048Env() for _ in range(num_envs)]
+    for env in envs:
+        env.reset()
+    next_log_episode = 100
+    next_eval_episode = eval_every
 
     while ep < episodes and time.time() - start < time_budget_seconds:
-        env.reset()
-        done = False
+        actions = select_actions(qnet, envs, epsilon)
+        sync_due = False
 
-        while not done:
-            action = select_action(qnet, env, epsilon)
-
+        for env, action in zip(envs, actions):
             if action is None:
-                break
-
+                env.reset()
+                continue
             state = encode(env.board)
             prev_max = env.board.max()
             _, reward, done, _ = env.step(action)
@@ -164,56 +233,76 @@ def train(episodes, time_budget_seconds, start_epsilon):
             shaped_reward = merge_reward + milestone_bonus
 
             buffer.append((state, action, shaped_reward, next_state, float(done), next_valid))
-
-            if len(buffer) >= batch_size:
-                batch = random.sample(buffer, batch_size)
-                states, actions, rewards, next_states, dones, next_valids = zip(*batch)
-
-                states = torch.tensor(np.array(states))
-                actions = torch.tensor(actions).long()
-                rewards = torch.tensor(rewards, dtype=torch.float32)
-                next_states = torch.tensor(np.array(next_states))
-                dones = torch.tensor(dones, dtype=torch.float32)
-                next_valids = torch.tensor(np.array(next_valids))
-
-                q_values = qnet(states).gather(1, actions.unsqueeze(1)).squeeze(1)
-
-                with torch.no_grad():
-                    next_q_online = qnet(next_states).masked_fill(~next_valids, -1e9)
-                    next_actions = next_q_online.argmax(1)
-                    next_q = target(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
-                    target_q = rewards + gamma * next_q * (1 - dones)
-
-                loss = nn.functional.smooth_l1_loss(q_values, target_q)
-                optimizer.zero_grad()
-                loss.backward()
-                optimizer.step()
-
             step_count += 1
-
             if step_count % sync_every == 0:
-                target.load_state_dict(qnet.state_dict())
+                sync_due = True
+            if done:
+                scores.append(env.score)
+                ep += 1
+                epsilon = max(epsilon_min, epsilon * epsilon_decay)
+                env.reset()
 
-        epsilon = max(epsilon_min, epsilon * epsilon_decay)
-        ep += 1
-        scores.append(env.score)
+        if len(buffer) >= learning_starts:
+            for _ in range(updates_per_rollout):
+                optimize(qnet, target, buffer, optimizer, batch_size, gamma)
+        if sync_due:
+            target.load_state_dict(qnet.state_dict())
 
-        if ep % 100 == 0:
+        while ep >= next_log_episode:
             recent = scores[-100:]
-            print(f"ep {ep:>7}  train  mean {np.mean(recent):>8.1f}  std {np.std(recent):>7.1f}  max {np.max(recent):>7.0f}  eps {epsilon:.3f}")
+            print(f"Episode: {next_log_episode:>7} | train | Mean Score: {np.mean(recent):>8.1f} | std: {np.std(recent):>7.1f} | Max: {np.max(recent):>7.0f} | Epsilon: {epsilon:.3f}")
+            next_log_episode += 100
 
-        if ep % 500 == 0:
-            eval_scores = evaluate(qnet)
-            print(f"ep {ep:>7}  eval   mean {np.mean(eval_scores):>8.1f}  std {np.std(eval_scores):>7.1f}  max {np.max(eval_scores):>7.0f}")
+        while ep >= next_eval_episode:
+            eval_scores = evaluate(qnet, games=eval_games, num_envs=num_envs)
+            print(f"Episode: {next_eval_episode:>7} | eval | Mean Score: {np.mean(eval_scores):>8.1f} | std: {np.std(eval_scores):>7.1f} | Max: {np.max(eval_scores):>7.0f}")
             save_weights(qnet)
+            next_eval_episode += eval_every
 
     save_weights(qnet)
     return ep
 
 
 if __name__ == "__main__":
-    start_epsilon = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
-    budget = float(sys.argv[2]) if len(sys.argv) > 2 else 480
+    parser = argparse.ArgumentParser(description="Train the 2048 DQN agent.")
+    parser.add_argument("start_epsilon", nargs="?", type=float, default=1.0)
+    parser.add_argument("budget", nargs="?", type=float, default=480)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Load dqn_weights.npz before training instead of starting fresh.",
+    )
+    parser.add_argument(
+        "--cpu-threads",
+        type=int,
+        default=6,
+        help="PyTorch CPU threads for batched learning updates (default: 6).",
+    )
+    parser.add_argument("--envs", type=int, default=4, help="Parallel environments per rollout (default: 4).")
+    parser.add_argument(
+        "--updates-per-rollout",
+        type=int,
+        default=1,
+        help="Gradient updates after each vectorized rollout (default: 1).",
+    )
+    parser.add_argument("--eval-every", type=int, default=2000, help="Episodes between evaluations (default: 2000).")
+    parser.add_argument("--eval-games", type=int, default=500, help="Games in each evaluation (default: 500).")
+    args = parser.parse_args()
 
-    episodes_run = train(episodes=100000, time_budget_seconds=budget, start_epsilon=start_epsilon)
+    if min(args.cpu_threads, args.envs, args.updates_per_rollout, args.eval_every, args.eval_games) < 1:
+        parser.error("Thread, environment, update, and evaluation counts must be at least 1")
+    torch.set_num_threads(args.cpu_threads)
+    torch.set_num_interop_threads(args.cpu_threads)
+    print(f"Using {args.cpu_threads} PyTorch CPU threads")
+
+    episodes_run = train(
+        episodes=100000,
+        time_budget_seconds=args.budget,
+        start_epsilon=args.start_epsilon,
+        resume=args.resume,
+        num_envs=args.envs,
+        updates_per_rollout=args.updates_per_rollout,
+        eval_every=args.eval_every,
+        eval_games=args.eval_games,
+    )
     print(f"trained for {episodes_run} episodes, weights saved to {WEIGHTS_PATH}")
