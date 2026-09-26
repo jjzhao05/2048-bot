@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import argparse
@@ -13,6 +14,8 @@ from game import Game2048Env, to_value
 from logger import log_game
 
 WEIGHTS_PATH = "dqn_weights.npz"
+BEST_WEIGHTS_PATH = "dqn_weights_best.npz"
+BEST_SCORE_PATH = "dqn_weights_best.json"
 OUTPUT_PATH = "outputs/dqn_games.csv"
 NUM_CHANNELS = 18
 
@@ -97,8 +100,10 @@ def select_actions(qnet, envs, epsilon):
     return actions
 
 
-def optimize(qnet, target, buffer, optimizer, batch_size, gamma):
-    batch = random.sample(buffer, batch_size)
+def optimize(qnet, target, buffer, priority_buffer, optimizer, batch_size, gamma):
+    priority_count = min(batch_size // 4, len(priority_buffer))
+    batch = random.sample(priority_buffer, priority_count) if priority_count else []
+    batch += random.sample(buffer, batch_size - priority_count)
     states, actions, rewards, next_states, dones, next_valids = zip(*batch)
 
     states = torch.from_numpy(np.array(states))
@@ -123,10 +128,10 @@ def optimize(qnet, target, buffer, optimizer, batch_size, gamma):
     optimizer.step()
 
 
-def save_weights(qnet):
+def save_weights(qnet, path=WEIGHTS_PATH):
     state_dict = qnet.state_dict()
     np.savez(
-        WEIGHTS_PATH,
+        path,
         w_conv_local=state_dict["conv_local.weight"].numpy(), b_conv_local=state_dict["conv_local.bias"].numpy(),
         w_conv_row=state_dict["conv_row.weight"].numpy(), b_conv_row=state_dict["conv_row.bias"].numpy(),
         w_conv_col=state_dict["conv_col.weight"].numpy(), b_conv_col=state_dict["conv_col.bias"].numpy(),
@@ -136,8 +141,8 @@ def save_weights(qnet):
     )
 
 
-def load_weights(qnet):
-    d = np.load(WEIGHTS_PATH)
+def load_weights(qnet, path=WEIGHTS_PATH):
+    d = np.load(path)
     state_dict = {
         "conv_local.weight": torch.tensor(d["w_conv_local"]), "conv_local.bias": torch.tensor(d["b_conv_local"]),
         "conv_row.weight": torch.tensor(d["w_conv_row"]), "conv_row.bias": torch.tensor(d["b_conv_row"]),
@@ -147,6 +152,18 @@ def load_weights(qnet):
         "fc3.weight": torch.tensor(d["w_fc3"]), "fc3.bias": torch.tensor(d["b_fc3"]),
     }
     qnet.load_state_dict(state_dict)
+
+
+def load_best_score():
+    if os.path.exists(BEST_SCORE_PATH):
+        with open(BEST_SCORE_PATH) as f:
+            return json.load(f)["mean_score"]
+    return float("-inf")
+
+
+def save_best_score(mean_score):
+    with open(BEST_SCORE_PATH, "w") as f:
+        json.dump({"mean_score": mean_score}, f)
 
 
 def evaluate(qnet, games=500, num_envs=4):
@@ -185,6 +202,10 @@ def train(
     updates_per_rollout=1,
     eval_every=2000,
     eval_games=500,
+    lr_drop_every=20000,
+    lr_drop_factor=0.5,
+    epsilon_kick_every=20000,
+    epsilon_kick_value=0.3,
 ):
     qnet = QNet()
 
@@ -196,6 +217,7 @@ def train(
     optimizer = optim.Adam(qnet.parameters(), lr=1e-3)
 
     buffer = deque(maxlen=100000)
+    priority_buffer = deque(maxlen=20000)
     batch_size = 64
     learning_starts = 2000
     gamma = 0.99
@@ -213,6 +235,9 @@ def train(
         env.reset()
     next_log_episode = 100
     next_eval_episode = eval_every
+    next_lr_drop_episode = lr_drop_every
+    next_epsilon_kick_episode = epsilon_kick_every
+    best_mean_score = load_best_score()
 
     while ep < episodes and time.time() - start < time_budget_seconds:
         actions = select_actions(qnet, envs, epsilon)
@@ -229,10 +254,13 @@ def train(
             next_valid = valid_mask(env)
 
             merge_reward = reward / 4.0
-            milestone_bonus = env.board.max() if env.board.max() > prev_max else 0.0
+            milestone_bonus = to_value(env.board.max()) if env.board.max() > prev_max else 0.0
             shaped_reward = merge_reward + milestone_bonus
 
-            buffer.append((state, action, shaped_reward, next_state, float(done), next_valid))
+            transition = (state, action, shaped_reward, next_state, float(done), next_valid)
+            buffer.append(transition)
+            if milestone_bonus > 0:
+                priority_buffer.append(transition)
             step_count += 1
             if step_count % sync_every == 0:
                 sync_due = True
@@ -244,7 +272,7 @@ def train(
 
         if len(buffer) >= learning_starts:
             for _ in range(updates_per_rollout):
-                optimize(qnet, target, buffer, optimizer, batch_size, gamma)
+                optimize(qnet, target, buffer, priority_buffer, optimizer, batch_size, gamma)
         if sync_due:
             target.load_state_dict(qnet.state_dict())
 
@@ -255,9 +283,26 @@ def train(
 
         while ep >= next_eval_episode:
             eval_scores = evaluate(qnet, games=eval_games, num_envs=num_envs)
-            print(f"Episode: {next_eval_episode:>7} | eval | Mean Score: {np.mean(eval_scores):>8.1f} | std: {np.std(eval_scores):>7.1f} | Max: {np.max(eval_scores):>7.0f}")
+            mean_score = np.mean(eval_scores)
+            print(f"Episode: {next_eval_episode:>7} | eval | Mean Score: {mean_score:>8.1f} | std: {np.std(eval_scores):>7.1f} | Max: {np.max(eval_scores):>7.0f}")
             save_weights(qnet)
+            if mean_score > best_mean_score:
+                best_mean_score = mean_score
+                save_weights(qnet, BEST_WEIGHTS_PATH)
+                save_best_score(best_mean_score)
+                print(f"Episode: {next_eval_episode:>7} | new best mean {best_mean_score:.1f}, saved to {BEST_WEIGHTS_PATH}")
             next_eval_episode += eval_every
+
+        while ep >= next_lr_drop_episode:
+            for group in optimizer.param_groups:
+                group["lr"] *= lr_drop_factor
+            print(f"Episode: {next_lr_drop_episode:>7} | lr dropped to {optimizer.param_groups[0]['lr']:.2e}")
+            next_lr_drop_episode += lr_drop_every
+
+        while ep >= next_epsilon_kick_episode:
+            epsilon = max(epsilon, epsilon_kick_value)
+            print(f"Episode: {next_epsilon_kick_episode:>7} | epsilon kicked to {epsilon:.3f}")
+            next_epsilon_kick_episode += epsilon_kick_every
 
     save_weights(qnet)
     return ep
@@ -287,6 +332,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--eval-every", type=int, default=2000, help="Episodes between evaluations (default: 2000).")
     parser.add_argument("--eval-games", type=int, default=500, help="Games in each evaluation (default: 500).")
+    parser.add_argument("--lr-drop-every", type=int, default=20000, help="Episodes between learning rate drops (default: 20000).")
+    parser.add_argument("--lr-drop-factor", type=float, default=0.5, help="Multiplier applied to the learning rate on each drop (default: 0.5).")
+    parser.add_argument("--epsilon-kick-every", type=int, default=20000, help="Episodes between epsilon kicks (default: 20000).")
+    parser.add_argument("--epsilon-kick-value", type=float, default=0.3, help="Epsilon floor applied on each kick (default: 0.3).")
     args = parser.parse_args()
 
     if min(args.cpu_threads, args.envs, args.updates_per_rollout, args.eval_every, args.eval_games) < 1:
@@ -304,5 +353,9 @@ if __name__ == "__main__":
         updates_per_rollout=args.updates_per_rollout,
         eval_every=args.eval_every,
         eval_games=args.eval_games,
+        lr_drop_every=args.lr_drop_every,
+        lr_drop_factor=args.lr_drop_factor,
+        epsilon_kick_every=args.epsilon_kick_every,
+        epsilon_kick_value=args.epsilon_kick_value,
     )
     print(f"trained for {episodes_run} episodes, weights saved to {WEIGHTS_PATH}")
